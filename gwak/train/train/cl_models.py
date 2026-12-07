@@ -38,6 +38,7 @@ from train.nets import MLP, Encoder, Decoder
 from train.callback import ModelCheckpoint
 from train.resnet_1d import ResNet1D
 from trainer import SupervisedSimCLRLoss
+from train.residual import ResidualSupCon  # noqa: F401  (class_path cl_models.ResidualSupCon)
 
 
 class GwakBaseModelClass(pl.LightningModule):
