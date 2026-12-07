@@ -8,7 +8,14 @@ cl_configs = [
     "ResNet_6d_narrow_band.test",
     "Random_6d",
     "ResNet_6d.test",
+    "SupCon_TF_gwak",
+    "StratRes_TF_gwak",
 ]
+# Two-stage embedders: child config -> parent config.
+# Rule train_cl_child trains the child from the parent's model_JIT.pt.
+cl_parents = {
+    "StratRes_TF_gwak": "SupCon_TF_gwak",
+}
 feature_modes = [
     "real",
     "real_imag",
@@ -36,6 +43,7 @@ fm_configs = [
 
     "NF_from_file.test",
     'FM_multiSignalAndBkg',
+    "Mahalanobis",
 ]
 
 wildcard_constraints:
@@ -44,6 +52,11 @@ wildcard_constraints:
     cl_config  = '|'.join([x for x in cl_configs]),
     coh_mode = '|'.join([x for x in feature_modes]),
     fm_config  = '|'.join([x for x in fm_configs]),
+
+ruleorder: train_cl_child > train_cl
+ruleorder: production_train_cl_child > production_train_cl
+ruleorder: train_mahalanobis > train_fm
+ruleorder: production_train_mahalanobis > production_train_fm
 
 rule train_cl:
     input:
@@ -103,6 +116,80 @@ rule production_train_cl:
             --data.init_args.data_tag {params.data_tag} \
             --data.ifos {wildcards.ifo_mode} \
             --model.num_ifos {params.num_ifos} \
+            --data.init_args.glitch_root {params.omicron}"
+
+# Second-stage embedder: same as train_cl, initialised from the model_JIT.pt
+# of the parent config (cl_parents)
+rule train_cl_child:
+    wildcard_constraints:
+        cl_config = '|'.join(cl_parents)
+    input:
+        arg = GWAK_ROOT / "gwak/train/train/cli.py",
+        config = GWAK_ROOT / 'gwak/train/configs/{cl_config}.yaml',
+        parent = lambda wildcards: (
+            OUTPUT_DIR / "models" / wildcards.ifo_mode / wildcards.data_ver
+            / cl_parents[wildcards.cl_config] / "model_JIT.pt"
+        ),
+    output:
+        model = Path(
+            OUTPUT_DIR
+            / "models/{ifo_mode}/{data_ver}/{cl_config}/model_JIT.pt"
+        )
+    params:
+        gwak_env = GWAK_ROOT / ".gwak/env.sh",
+        pyproject = GWAK_ROOT / "gwak/train/pyproject.toml",
+        logger_dir = directory(
+            OUTPUT_DIR / "models/{ifo_mode}/{data_ver}/{cl_config}"
+        ),
+        omicron = lambda wildcards: (
+            DATA_DIR / wildcards.ifo_mode / "omicron" / "O4_MDC_background_snr-g10"
+        ),
+        data_tag = lambda wildcards: data_ver_to_path[wildcards.data_ver],
+        num_ifos = lambda wildcards: ifos_to_ifo_num[wildcards.ifo_mode],
+    shell:
+        'source {params.gwak_env}; uv run \
+            --project {params.pyproject} python {input.arg} fit \
+            --config {input.config} \
+            --trainer.logger.save_dir {params.logger_dir} \
+            --data.init_args.data_tag {params.data_tag} \
+            --data.ifos {wildcards.ifo_mode} \
+            --model.num_ifos {params.num_ifos} \
+            --model.init_args.init_from {input.parent} \
+            --data.init_args.glitch_root {params.omicron}'
+
+# Same as train_cl_child, but runs inside the train.sif container
+rule production_train_cl_child:
+    wildcard_constraints:
+        cl_config = '|'.join(cl_parents)
+    input:
+        arg = GWAK_ROOT / "gwak/train/train/cli.py",
+        config = GWAK_ROOT / 'gwak/train/configs/{cl_config}.yaml',
+        parent = lambda wildcards: (
+            CONTAINER_OUTPUT_DIR / "models" / wildcards.ifo_mode / wildcards.data_ver
+            / cl_parents[wildcards.cl_config] / "model_JIT.pt"
+        ),
+    output:
+        model = Path(
+            CONTAINER_OUTPUT_DIR
+            / "models/{ifo_mode}/{data_ver}/{cl_config}/model_JIT.pt"
+        )
+    params:
+        logger_dir = directory(
+            CONTAINER_OUTPUT_DIR / "models/{ifo_mode}/{data_ver}/{cl_config}"
+        ),
+        omicron = lambda wildcards: (
+            DATA_DIR / wildcards.ifo_mode / "omicron" / "O4_MDC_background_snr-g10"
+        ),
+        data_tag = lambda wildcards: data_ver_to_path[wildcards.data_ver],
+        num_ifos = lambda wildcards: ifos_to_ifo_num[wildcards.ifo_mode],
+    shell:
+        "/opt/env/bin/python {input.arg} fit \
+            --config {input.config} \
+            --trainer.logger.save_dir {params.logger_dir} \
+            --data.init_args.data_tag {params.data_tag} \
+            --data.ifos {wildcards.ifo_mode} \
+            --model.num_ifos {params.num_ifos} \
+            --model.init_args.init_from {input.parent} \
             --data.init_args.glitch_root {params.omicron}"
 
 rule precompute_embeddings:
@@ -232,6 +319,51 @@ rule production_train_fm:
             --model.feature_mode {wildcards.coh_mode} \
             --data.embedding_path {input.precom_data_dir}/embeddings.npy \
             --data.features_path {input.precom_data_dir}/correlations.npy"
+
+# Mahalanobis background model in place of the flow: fitted in closed form from
+# the precomputed background embeddings. Same output path as train_fm, so
+# combine_models is unchanged.
+rule train_mahalanobis:
+    wildcard_constraints:
+        fm_config = "Mahalanobis"
+    input:
+        arg = GWAK_ROOT / "gwak/train/train/mahalanobis.py",
+        config = GWAK_ROOT / "gwak/train/configs/{fm_config}.yaml",
+        precom_data_dir = rules.precompute_embeddings.output.precom_data_dir
+    output:
+        model = Path(
+            OUTPUT_DIR / "models"
+            / "{ifo_mode}/{data_ver}/{cl_config}_{coh_mode}_{fm_config}"
+            / "model_JIT.pt"
+        ),
+    params:
+        gwak_env = GWAK_ROOT / ".gwak/env.sh",
+        pyproject = GWAK_ROOT / "gwak/train/pyproject.toml",
+    shell:
+        'source {params.gwak_env}; uv run \
+            --project {params.pyproject} python {input.arg} \
+            --reference-dir {input.precom_data_dir} \
+            --config {input.config} \
+            --outfile {output.model}'
+
+rule production_train_mahalanobis:
+    wildcard_constraints:
+        fm_config = "Mahalanobis"
+    input:
+        arg = GWAK_ROOT / "gwak/train/train/mahalanobis.py",
+        config = GWAK_ROOT / "gwak/train/configs/{fm_config}.yaml",
+        precom_data_dir = rules.production_precompute_embeddings.output.precom_data_dir
+    output:
+        model = Path(
+            CONTAINER_OUTPUT_DIR / "models"
+            / "{ifo_mode}/{data_ver}/{cl_config}_{coh_mode}_{fm_config}"
+            / "model_JIT.pt"
+        ),
+    shell:
+        "/opt/env/bin/python {input.arg} \
+            --reference-dir {input.precom_data_dir} \
+            --config {input.config} \
+            --outfile {output.model}"
 
 rule combine_models:
     input:

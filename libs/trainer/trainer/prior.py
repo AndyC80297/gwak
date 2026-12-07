@@ -85,6 +85,89 @@ class IntUniform(torchdist.Distribution):
         )
 
 
+class StratifiedPowerLaw(torchdist.Distribution):
+    """SNR prior for SNR-stratified batches.
+
+    A power law p(x) ~ x^index on [minimum, maximum] is steep: with index -3
+    and 4..50 more than half of the injections sit below SNR 6, so a batch is
+    dominated by events that are barely there. Here the range is cut at
+    ``edges`` and every bin is drawn with the same probability; inside a bin
+    the power law is kept. ``edges: []`` (one bin) is the plain power law.
+
+    ``stratified`` can be switched off at run time to draw from the plain
+    power law with the same range and index (``cl_models.ResidualSupCon``
+    does so while it measures the class centroids of its parent).
+    """
+    arg_constraints = {}
+    has_rsample = True
+
+    def __init__(
+        self,
+        minimum: float,
+        maximum: float,
+        index: float,
+        edges: list,
+        stratified: bool = True,
+        validate_args=None,
+    ):
+        bounds = [float(minimum), *[float(e) for e in edges], float(maximum)]
+        if bounds[0] <= 0 or any(a >= b for a, b in zip(bounds[:-1], bounds[1:])):
+            raise ValueError(
+                "need 0 < minimum < edges (increasing) < maximum, "
+                f"got {bounds}"
+            )
+        self.bounds = torch.tensor(bounds, dtype=torch.float64)
+        self.index = float(index)
+        self.stratified = stratified
+        super().__init__(torch.Size(), validate_args=False)
+
+    @property
+    def n_bins(self):
+        return len(self.bounds) - 1
+
+    def _antiderivative(self, x):
+        # F(x) with dF/dx = x^index
+        k = self.index + 1
+        return torch.log(x) if k == 0 else x**k / k
+
+    def _inverse_antiderivative(self, y):
+        k = self.index + 1
+        return torch.exp(y) if k == 0 else (k * y) ** (1 / k)
+
+    def _limits(self, bins=None):
+        if bins is None:
+            return self.bounds[0], self.bounds[-1]
+        return self.bounds[bins], self.bounds[bins + 1]
+
+    def rsample(self, sample_shape=torch.Size()):
+        shape = torch.Size(sample_shape)
+        bins = None
+        if self.stratified:
+            bins = torch.randint(self.n_bins, shape)
+        low, high = self._limits(bins)
+        f_low, f_high = self._antiderivative(low), self._antiderivative(high)
+        u = torch.rand(shape, dtype=torch.float64)
+        x = self._inverse_antiderivative(f_low + u * (f_high - f_low))
+        return torch.minimum(torch.maximum(x, low), high).float()
+
+    def sample(self, sample_shape=torch.Size()):
+        with torch.no_grad():
+            return self.rsample(sample_shape)
+
+    def log_prob(self, value):
+        x = torch.as_tensor(value, dtype=torch.float64)
+        inside = (x >= self.bounds[0]) & (x <= self.bounds[-1])
+        xc = x.clamp(self.bounds[0], self.bounds[-1])
+        bins, weight = None, 1.0
+        if self.stratified:
+            bins = (torch.bucketize(xc, self.bounds, right=True) - 1).clamp(0, self.n_bins - 1)
+            weight = 1.0 / self.n_bins
+        low, high = self._limits(bins)
+        norm = self._antiderivative(high) - self._antiderivative(low)
+        logp = self.index * torch.log(xc) - torch.log(norm) + math.log(weight)
+        return torch.where(inside, logp, torch.full_like(logp, -math.inf)).float()
+
+
 class SineGaussianHighFrequency(BasePrior):
 
     def __init__(self):
